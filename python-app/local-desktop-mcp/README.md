@@ -1,72 +1,53 @@
-# Local desktop MCP server (four named tools, no API key)
+# Local desktop control with OpenCode
 
-A drop-in alternative to the `exec_py` approach in [`../app/responses_loop.py`](../app/responses_loop.py),
-built while adapting this sample's screenshot → action → screenshot loop to a **local** model served by
-`llama-server` and driven by OpenCode instead of the Responses API.
+Use a local vision model to inspect and drive the primary Windows monitor. While the desktop tools are active, Windows shows a yellow screen outline, a blue pointer at the latest agent click, and an Esc hint. The indicator stays out of the model's screenshot and lets clicks and keystrokes reach your app.
 
-Nothing in `python-app/app/` is modified. This directory is self-contained: two files, stdlib + `pyautogui`
-+ `mcp` + `pynput`, no `OPENAI_API_KEY`.
+## Set up on the Windows desktop you want to control
 
-## What changed, and why
+Requires Windows 10 version 2004 or later, Python 3.12+ with Tk, and OpenCode v2. OpenCode launches the desktop server in your interactive Windows session. Your model endpoint can run on the same machine or a different one.
 
-| Upstream | Here | Why |
-|---|---|---|
-| One `exec_py` tool: the model writes arbitrary Python | Four named tools: `screenshot`, `click`, `type_text`, `press_key` | A local 35B model writes worse Python than a frontier model. Named tools with validated arguments fail as a clear error message instead of a stack trace, and the model cannot read files or reach the network by accident. |
-| Responses API, `OPENAI_API_KEY`, `previous_response_id` | Any OpenAI-compatible base URL (`http://127.0.0.1:8090/v1`) | The loop runs on the client side, so a local server needs no server-side conversation state. |
-| `log()` text + `display()` images returned as `function_call_output` | Screenshot returned as an MCP tool result with MIME `image/png` | Same image, different transport. Requires the client's MCP server entry to be non-Code-Mode, or the image is serialized into text instead of forwarded natively. |
-| Full-resolution `pyautogui.screenshot()` | Downscaled to 1280 wide, 256-colour palette | 563 KB → 190 KB per shot on a 2560x1440 desktop. Cheaper in tokens and latency; UI text stays legible. |
-| Failsafe corner ends the run | Visible banner + global **Esc** | A corner is easy to hit by accident and impossible to explain to a model that is about to click there. The banner names the agent and states the escape hatch. |
-| Held-input release on stop | Same idea: every tool checks the cancel flag before acting | `type_text` checks every 80 characters, so a long paste stops mid-way instead of finishing. |
+From this checkout, install the server dependencies in a virtual environment:
 
-## The two details that took the longest
+~~~powershell
+cd python-app/local-desktop-mcp
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install 'mcp>=2.3,<3' pyautogui pynput Pillow
+~~~
 
-- **One coordinate system.** The model reads a point off the screenshot it was given, so `click` accepts
-  *image* coordinates and maps them to the physical screen. The model never needs to know the display is
-  2560x1440. `SetProcessDpiAwarenessContext(-4)` must run before `pyautogui` is imported, or PIL's grab and
-  the mouse disagree whenever display scaling is not 100%.
-- **The banner must not appear in screenshots.** It is a topmost Tk window with
-  `WDA_EXCLUDEFROMCAPTURE`, so it is visible to the human and invisible to the model. Without that the model
-  reads its own banner and starts reasoning about it. It also never takes focus, or typed text would land in
-  the banner instead of the target window.
+Merge this entry into your existing OpenCode config. Replace both paths with absolute paths from the Windows checkout.
 
-## Run it
-
-```powershell
-python server.py          # speaks MCP over stdin/stdout
-```
-
-Client config (OpenCode shown; T3 Code inherits it):
-
-```jsonc
+~~~jsonc
 {
   "mcp": {
     "servers": {
       "desktop": {
         "type": "local",
-        "command": ["python", "<path>\\local-desktop-mcp\\server.py"],
+        "command": [
+          "C:/path/to/openai-cua-sample-app/python-app/local-desktop-mcp/.venv/Scripts/python.exe",
+          "C:/path/to/openai-cua-sample-app/python-app/local-desktop-mcp/server.py"
+        ],
         "codemode": false,
-        "timeout": { "startup": 60000, "execution": 120000 }
+        "timeout": { "execution": 120000 }
       }
     }
   }
 }
-```
+~~~
 
-`codemode: false` is load-bearing: it is what makes the screenshot arrive as a native tool-result image.
+Keep `codemode: false` so the model gets the screenshot tool directly with a PNG result. Open `/mcps` in OpenCode and wait for `desktop` to connect before prompting. You can also check the connection with `opencode mcp list` from the same project.
 
-Environment: `CUA_AGENT_LABEL` (name shown in the banner, default `OpenCode`), `CUA_BANNER_SECONDS`
-(auto-hide delay, default 10).
+Use your existing local provider. The selected model and its server need **image input and structured tool calls** together. For a custom model in OpenCode v2, check that `capabilities` includes `"input": ["text", "image"]` and `"tools": true`. If you use llama-server, load the vision projector that matches the model. The capabilities setting describes what the endpoint already supports. See [OpenCode model setup](https://opencode.ai/docs/models/#compatible).
 
-## Verified on
+## Run a desktop task
 
-`Qwen3.6-35B-A3B` at Q4 through `llama-server` build `b12627`, and `Qwen3.5-9B` via Ollama:
+OpenCode discovers the [desktop-control skill](../../.opencode/skills/desktop-control/SKILL.md) when started in this checkout. For use from other projects, copy its folder into your global OpenCode `skills` directory, usually `~/.config/opencode/skills`. The skill gives the model a screenshot → action → verification loop. The Windows server draws the indicators independently of the model.
 
-- read a 4-character code from an image that was never in the prompt, then emitted a real structured tool
-  call and used the returned value in the next turn;
-- through OpenCode: screenshot → `click` → `type_text` → screenshot typed a phrase into a blank Notepad and
-  read it back from a fresh capture;
-- banner present while tools run, absent from the captured PNG (0 banner pixels), Esc refuses the next
-  action with the cursor unmoved, and the agent's own `press_key("esc")` is not treated as a cancel.
+For a first test, open a blank Notepad window and ask:
 
-The canonical copy of these two files lives with the rest of that setup's notes; this fork is the public
-record of where the design came from.
+> Load the desktop-control skill. Click the blank Notepad document, type "Desktop control test", then verify it in a fresh screenshot and release control.
+
+Press **Esc** while the indicator is visible to interrupt input. Desktop tools stay paused until a new session starts. When the model finishes a task, it calls the session tool to clear the indicator. If it exits without releasing, the indicator hides after 60 seconds without desktop activity.
+
+Set `CUA_AGENT_LABEL` to change the label and `CUA_BANNER_SECONDS` to change the idle timeout.
+
+The server captures a PNG up to 1280 pixels wide, scales click coordinates back to the primary monitor, and sends keystrokes to the focused app.

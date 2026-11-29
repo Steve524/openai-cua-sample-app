@@ -1,264 +1,213 @@
-"""Local desktop-control MCP server (stdio) for Windows.
-
-Four named tools: screenshot, click, type_text, press_key.
-
-Screenshots and click coordinates share one coordinate system: the screenshot
-image, origin at its top-left. Images are downscaled to MAX_IMAGE_WIDTH before
-they leave the process, and click() maps those coordinates back to the physical
-screen. The process is made per-monitor DPI aware at startup so PIL's grab and
-pyautogui's mouse agree even when display scaling is not 100%.
-
-Run: python server.py   (speaks MCP over stdin/stdout; not meant for a terminal)
-"""
+"""Local desktop-control MCP server for Windows, served over stdio."""
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import io
-import sys
 import threading
+import time
+from functools import wraps
+from typing import Literal
 
-# --- DPI awareness must be set before pyautogui/PIL touch the screen --------
+# Set DPI awareness before PyAutoGUI or Pillow touch the screen.
 try:
-    ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)  # PER_MONITOR_AWARE_V2
-except Exception:
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PER_MONITOR_DPI_AWARE
-    except Exception:
-        pass
+    if not ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except AttributeError:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
 
 import pyautogui
 from mcp.server.mcpserver import Image, MCPServer
+from overlay import Overlay
 from PIL import Image as PILImage
 
-pyautogui.FAILSAFE = False  # a click at the screen corner is legitimate here
-pyautogui.PAUSE = 0.05      # let Windows settle between synthetic events
+pyautogui.FAILSAFE = False  # A click at the screen corner is legitimate here.
+pyautogui.PAUSE = 0.05
+
+MAX_IMAGE_WIDTH = 1280
+MAX_TEXT = 10_000
+CANCELLED = "CANCELLED: the user pressed Esc. Stop desktop actions until the user asks to resume."
 
 server = MCPServer(
     name="desktop",
     instructions=(
-        "Controls the mouse, keyboard and screen of the local Windows desktop. "
-        "screenshot returns the primary monitor as a downscaled PNG plus its pixel "
-        "size; click x/y are in that same screenshot coordinate system and are "
-        "mapped to the physical screen for you, so a point read off a screenshot "
-        "can be clicked directly. Always take a screenshot first, then act, then "
-        "take another screenshot to confirm the result. Tools act on whatever "
-        "window currently has focus."
+        "Start a new Windows desktop task with session(action='start'). "
+        "Take a screenshot, do one action, then take another screenshot to verify. "
+        "Click coordinates are pixels in the screenshot and the keyboard acts on the focused window. "
+        "Call session(action='finish') when done. Stop immediately on CANCELLED."
     ),
 )
 
-MAX_TEXT = 10_000
-# Screenshots are downscaled to this width before leaving the process. Big PNGs
-# are slow to move and cost a lot of image tokens; the model then works in image
-# coordinates and click() maps them back to physical pixels.
-MAX_IMAGE_WIDTH = 1280
-
-# Characters typed between Esc checks. Long typing is the only action that can
-# run for more than a moment, so it is the only one that needs slicing.
-TYPE_CHUNK = 80
-
-CANCELLED = (
-    "CANCELLED: the user pressed Esc and took back control. Stop acting on the "
-    "desktop and ask what they want next. Do not retry the same action."
-)
+_overlay: Overlay | None = None
+_desktop_lock = threading.Lock()
 
 
-class _NoOverlay:
-    """Stand-in when Tk/pynput are unavailable; the tools still work."""
+def _serialized(tool):
+    @wraps(tool)
+    def run(*args, **kwargs):
+        with _desktop_lock:
+            return tool(*args, **kwargs)
 
-    def show(self) -> None: ...
-    def hide(self) -> None: ...
-    def take_cancel(self) -> bool: return False
-    def injecting(self): return contextlib.nullcontext()
-
-
-_overlay = None
-_overlay_lock = threading.Lock()
+    return run
 
 
-def _banner():
-    """Lazily create the banner: a health-check spawn should not open a window."""
+def _indicator() -> Overlay:
+    """Create the indicator on first use so listing tools leaves the desktop alone."""
     global _overlay
     if _overlay is None:
-        with _overlay_lock:
-            if _overlay is None:
-                try:
-                    from overlay import Overlay
-                    _overlay = Overlay()
-                except Exception as exc:  # never let the banner break the tools
-                    print(f"cua overlay unavailable: {exc}", file=sys.stderr)
-                    _overlay = _NoOverlay()
+        _overlay = Overlay()
     return _overlay
 
 
-def _check_cancel() -> str | None:
-    """Show the banner, then report a pending Esc."""
-    banner = _banner()
-    banner.show()
-    return CANCELLED if banner.take_cancel() else None
+@server.tool()
+@_serialized
+def session(action: Literal["start", "finish"]) -> str:
+    """Start a new user-authorized desktop task, or release its control indicator.
+
+    After CANCELLED, use start only when the user asks you to resume.
+    """
+    if action == "finish":
+        if _overlay is not None:
+            _overlay.finish()
+        return "Desktop indicator released."
+    active = _indicator().activate(pyautogui.position(), restart=True)
+    return "Desktop indicator active. Take a screenshot first." if active else CANCELLED
 
 
-def _screen_size() -> tuple[int, int]:
-    w, h = pyautogui.size()
-    return int(w), int(h)
-
-
-def _grab() -> tuple[bytes, tuple[int, int], tuple[int, int]]:
-    """Return (png bytes, image size, physical screen size)."""
-    shot = pyautogui.screenshot()
-    if not isinstance(shot, PILImage.Image):  # pyautogui returns PIL on Windows
-        shot = PILImage.frombytes("RGB", shot.size, shot.rgb)
-    full = shot.size
-    if shot.width > MAX_IMAGE_WIDTH:
-        height = round(shot.height * MAX_IMAGE_WIDTH / shot.width)
-        shot = shot.resize((MAX_IMAGE_WIDTH, height), PILImage.LANCZOS)
-    # Screenshots are flat colour, so a 256-colour palette stays perfectly
-    # legible while cutting the PNG roughly in half. Small payloads matter:
-    # a big tool result is slow to move and costs a lot of image tokens.
-    shot = shot.convert("P", palette=PILImage.ADAPTIVE, colors=256)
-    buf = io.BytesIO()
-    shot.save(buf, format="PNG", optimize=True)
-    return buf.getvalue(), shot.size, full
-
-
-def _image_size(full: tuple[int, int]) -> tuple[int, int]:
-    w, h = full
-    if w > MAX_IMAGE_WIDTH:
-        return MAX_IMAGE_WIDTH, round(h * MAX_IMAGE_WIDTH / w)
-    return w, h
-
-
-def _to_physical(x: int, y: int) -> tuple[int, int]:
-    """Map a coordinate read off a screenshot to physical screen pixels."""
-    full = _screen_size()
-    img = _image_size(full)
-    return round(x * full[0] / img[0]), round(y * full[1] / img[1])
+def _image_size(width: int, height: int) -> tuple[int, int]:
+    if width > MAX_IMAGE_WIDTH:
+        return MAX_IMAGE_WIDTH, round(height * MAX_IMAGE_WIDTH / width)
+    return width, height
 
 
 @server.tool()
+@_serialized
 def screenshot(reason: str) -> list:
-    """Capture the primary monitor and return it as a PNG image.
-
-    Use this before every action to see the current state, and after every
-    action to confirm it worked. The image is downscaled for transport; the
-    text part reports the image size, and click() takes coordinates in that
-    same image space.
+    """Capture the primary monitor as a PNG before and after each desktop action.
 
     Args:
         reason: One short sentence on why you are taking this screenshot.
     """
-    _banner().show()
-    raw, (w, h), (fw, fh) = _grab()
-    note = (
-        f"Screenshot image: {w}x{h} pixels, origin (0,0) at top-left. "
-        f"Click x/y use these same {w}x{h} image coordinates; the tool maps them to the "
-        f"{fw}x{fh} physical screen."
-    )
-    if reason:
-        note += f" Reason: {reason}"
-    return [note, Image(data=raw, format="png")]
+    if not _indicator().activate(pyautogui.position()):
+        return [CANCELLED]
+
+    shot = pyautogui.screenshot()
+    dimensions = _image_size(*shot.size)
+    if shot.size != dimensions:
+        shot = shot.resize(dimensions, PILImage.Resampling.LANCZOS)
+    shot = shot.convert("P", palette=PILImage.Palette.ADAPTIVE, colors=256)
+    buf = io.BytesIO()
+    shot.save(buf, format="PNG", optimize=True)
+    width, height = dimensions
+    return [
+        f"Screenshot: {width}x{height} pixels. Click uses these coordinates from the top left.",
+        Image(data=buf.getvalue(), format="png"),
+    ]
 
 
 @server.tool()
+@_serialized
 def click(x: int, y: int, button: str = "left", clicks: int = 1) -> str:
-    """Click a point on the primary monitor.
+    """Click a point on the primary monitor using the latest screenshot coordinates.
 
     Args:
-        x: Horizontal position in the screenshot image, 0 = left edge.
-        y: Vertical position in the screenshot image, 0 = top edge.
-        button: "left", "right", or "middle".
-        clicks: Number of clicks, 1 or 2 (2 = double-click).
-
-    Coordinates are in the same space as the image `screenshot` returns, and are
-    mapped to the physical screen for you.
+        x: Horizontal pixel in the screenshot, from the left edge.
+        y: Vertical pixel in the screenshot, from the top edge.
+        button: left, right, or middle.
+        clicks: 1 for a single click, or 2 for a double-click.
     """
-    img_w, img_h = _image_size(_screen_size())
-    if not (0 <= x < img_w and 0 <= y < img_h):
-        return f"ERROR: ({x},{y}) is outside the screenshot ({img_w}x{img_h}). Take a screenshot and use coordinates inside it."
+    width, height = pyautogui.size()
+    image_width, image_height = _image_size(width, height)
+    if not (0 <= x < image_width and 0 <= y < image_height):
+        return f"ERROR: ({x},{y}) is outside the {image_width}x{image_height} screenshot."
     if button not in ("left", "right", "middle"):
-        return f'ERROR: button must be "left", "right" or "middle", got {button!r}.'
+        return "ERROR: button must be left, right, or middle."
     if clicks not in (1, 2):
-        return f"ERROR: clicks must be 1 or 2, got {clicks}."
-    stopped = _check_cancel()
-    if stopped:
-        return stopped
-    px, py = _to_physical(x, y)
-    banner = _banner()
-    with banner.injecting():
-        pyautogui.click(x=px, y=py, button=button, clicks=clicks, interval=0.08)
-    return f"Clicked {button} at image ({x},{y}) = screen ({px},{py}) x{clicks}. Take a screenshot to verify."
+        return "ERROR: clicks must be 1 or 2."
+
+    indicator = _indicator()
+    if not indicator.activate(pyautogui.position()):
+        return CANCELLED
+    px = min(width - 1, round(x * width / image_width))
+    py = min(height - 1, round(y * height / image_height))
+    indicator.move(px, py)
+    for index in range(clicks):
+        if index:
+            time.sleep(0.08)
+        if not indicator.continue_action():
+            return CANCELLED
+        pyautogui.click(x=px, y=py, button=button, _pause=False)
+    if not indicator.continue_action():
+        return CANCELLED
+    return f"Clicked {button} at image ({x},{y}) x{clicks}. Take a screenshot to verify."
 
 
 @server.tool()
+@_serialized
 def type_text(text: str, interval: float = 0.01) -> str:
-    """Type text into the window that currently has focus.
+    """Type keystrokes into a field you already focused. Max 10000 characters.
 
     Args:
-        text: The text to type. Newlines and tabs are supported. Max 10000 characters.
+        text: Text to type. Tabs and newlines send their corresponding keys.
         interval: Seconds between keystrokes, 0 to 0.5.
-
-    This sends real keystrokes, so click the target field first. Nothing is
-    submitted; pressing Enter is a separate press_key call.
     """
     if not text:
         return "ERROR: text is empty."
     if len(text) > MAX_TEXT:
-        return f"ERROR: text is {len(text)} characters; the limit is {MAX_TEXT}."
+        return f"ERROR: text exceeds the {MAX_TEXT} character limit."
     if not (0 <= interval <= 0.5):
-        return f"ERROR: interval must be between 0 and 0.5, got {interval}."
-    banner = _banner()
-    done = 0
-    while done < len(text):
-        banner.show()
-        if banner.take_cancel():
-            return CANCELLED if not done else f"{CANCELLED} ({done} of {len(text)} characters were typed.)"
-        with banner.injecting():
-            pyautogui.typewrite(text[done:done + TYPE_CHUNK], interval=interval)
-        done += TYPE_CHUNK
+        return "ERROR: interval must be between 0 and 0.5."
+
+    indicator = _indicator()
+    if not indicator.activate(pyautogui.position()):
+        return CANCELLED
+    for done, character in enumerate(text):
+        if not indicator.continue_action():
+            return f"{CANCELLED} ({done} of {len(text)} keystrokes sent.)"
+        pyautogui.write(character, interval=interval, _pause=False)
+    if not indicator.continue_action():
+        return CANCELLED
     return f"Typed {len(text)} characters. Take a screenshot to verify."
 
 
 @server.tool()
+@_serialized
 def press_key(key: str, presses: int = 1) -> str:
-    """Press a key, or a key combination.
+    """Press a key or a plus-joined key combination in the focused window.
 
     Args:
-        key: A key name such as "enter", "tab", "esc", "backspace", "delete",
-            "up", "down", "left", "right", "home", "end", "space", "f1".."f12",
-            a single character such as "a", or a "+"-joined combination such as
-            "ctrl+a", "ctrl+shift+t" or "alt+f4".
-        presses: How many times to press it, 1 to 20. Not allowed for combinations.
+        key: For example enter, tab, esc, down, f5, a, ctrl+a, or ctrl+shift+t.
+        presses: 1 to 20 for a single key. Combinations require 1.
     """
-    valid = set(pyautogui.KEYBOARD_KEYS)
-    parts = [p.strip().lower() for p in key.split("+") if p.strip()]
-    if not parts:
-        return "ERROR: key is empty."
-    bad = [p for p in parts if p not in valid]
-    if bad:
-        return f"ERROR: {bad[0]!r} is not a valid key name. Valid examples: enter, tab, esc, ctrl, shift, alt, space, f5, a."
-    if not (1 <= presses <= 20):
-        return f"ERROR: presses must be between 1 and 20, got {presses}."
+    parts = [part.strip().lower() for part in key.split("+") if part.strip()]
+    if not parts or any(part not in pyautogui.KEYBOARD_KEYS for part in parts):
+        return "ERROR: enter a valid key name or combination."
+    if not (1 <= presses <= 20) or (len(parts) > 1 and presses != 1):
+        return "ERROR: use 1 to 20 presses for one key and 1 for a combination."
+
+    indicator = _indicator()
+    if not indicator.activate(pyautogui.position()):
+        return CANCELLED
     if len(parts) > 1:
-        if presses != 1:
-            return "ERROR: presses is only supported for a single key, not a combination."
-        stopped = _check_cancel()
-        if stopped:
-            return stopped
-        with _banner().injecting():
-            pyautogui.hotkey(*parts, interval=0.05)
-        return f"Pressed {'+'.join(parts)}. Take a screenshot to verify."
-    stopped = _check_cancel()
-    if stopped:
-        return stopped
-    with _banner().injecting():
-        pyautogui.press(parts[0], presses=presses, interval=0.05)
-    return f"Pressed {parts[0]} x{presses}. Take a screenshot to verify."
+        held = []
+        try:
+            for part in parts:
+                if not indicator.continue_action():
+                    return CANCELLED
+                held.append(part)
+                pyautogui.keyDown(part)
+        finally:
+            for part in reversed(held):
+                pyautogui.keyUp(part, _pause=False)
+    else:
+        for _ in range(presses):
+            if not indicator.continue_action():
+                return CANCELLED
+            pyautogui.press(parts[0])
+    if not indicator.continue_action():
+        return CANCELLED
+    return f"Pressed {'+'.join(parts)} x{presses}. Take a screenshot to verify."
 
 
 if __name__ == "__main__":
-    try:
-        server.run("stdio")
-    except Exception as exc:  # keep stdio clean: report on stderr only
-        print(f"desktop MCP server failed: {exc}", file=sys.stderr)
-        raise
+    server.run("stdio")

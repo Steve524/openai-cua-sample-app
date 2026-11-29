@@ -1,194 +1,164 @@
-"""'<agent> is using your computer  ·  Esc to cancel' banner.
-
-Shown by the desktop MCP server while an agent drives the mouse and keyboard.
-Design constraints that matter:
-
-- It runs its own Tk thread, because the MCP server owns the main thread.
-- It never takes focus, or typed text would land in the banner.
-- It is excluded from screen capture (WDA_EXCLUDEFROMCAPTURE), so the banner
-  never appears in the screenshots the model is about to read.
-- Esc is watched globally with pynput and latches a cancel flag that the tools
-  check before acting.
-"""
+"""Non-activating Windows desktop indicator and physical Esc cancellation."""
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
+import math
 import os
-import queue
 import threading
 import time
+from ctypes import wintypes
 
-WDA_EXCLUDEFROMCAPTURE = 0x00000011
-BG = "#0b64c9"
-FG = "white"
-
-
-def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
-    points = [
-        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-        x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-        x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
-    ]
-    return canvas.create_polygon(points, smooth=True, **kw)
+POINTER_SHAPE = ((0, 0), (5, 24), (10, 17), (16, 23), (20, 19), (14, 13), (23, 11))
 
 
 class Overlay:
-    def __init__(self, label: str | None = None, idle_seconds: float | None = None):
-        self.label = label or os.environ.get("CUA_AGENT_LABEL") or "OpenCode"
-        if idle_seconds is None:
-            try:
-                idle_seconds = float(os.environ.get("CUA_BANNER_SECONDS", "10"))
-            except ValueError:
-                idle_seconds = 10.0
-        self.idle_seconds = max(2.0, idle_seconds)
-        self.idle_ms = int(self.idle_seconds * 1000)
-        self._q: queue.Queue = queue.Queue()
-        self._cancel = threading.Event()
+    def __init__(self):
+        self.label = os.environ.get("CUA_AGENT_LABEL") or "OpenCode"
+        try:
+            seconds = float(os.environ.get("CUA_BANNER_SECONDS", "60"))
+        except ValueError:
+            seconds = 60
+        self.idle_seconds = max(2, seconds) if math.isfinite(seconds) else 60
+        self._lock = threading.Lock()
         self._ready = threading.Event()
-        self._injecting = 0
-        self._inject_lock = threading.Lock()
-        # Esc only cancels while the banner is on screen. Otherwise an Esc
-        # pressed for some unrelated reason minutes later would silently
-        # abort the next thing the agent does.
-        self._last_show = 0.0
-        self._thread = threading.Thread(target=self._run, name="cua-overlay", daemon=True)
-        self._thread.start()
-        self._ready.wait(5)
-        self._watch_escape()
+        self._shown = threading.Event()
+        self._deadline = 0.0
+        self._cancelled = False
+        self._pointer = (0, 0)
+        self._error = None
+        threading.Thread(target=self._run, name="cua-overlay", daemon=True).start()
+        if not self._ready.wait(5) or self._error:
+            raise RuntimeError("Could not start the desktop indicator") from self._error
 
-    # ---- public API (safe from any thread) --------------------------------
+        from pynput import keyboard
 
-    def show(self) -> None:
-        """Show the banner and push back the auto-hide deadline."""
-        self._last_show = time.monotonic()
-        self._q.put(("show", None))
-
-    def hide(self) -> None:
-        """Hide the banner now (the Esc listener uses this path too)."""
-        self._q.put(("hide", None))
-
-    def take_cancel(self) -> bool:
-        """True once if the user pressed Esc since the last check."""
-        if self._cancel.is_set():
-            self._cancel.clear()
-            return True
-        return False
-
-    @contextlib.contextmanager
-    def injecting(self):
-        """Mark a span where this process is synthesising input.
-
-        Esc pressed by the agent itself must not count as the user cancelling,
-        so the listener ignores key events while a span is open.
-        """
-        with self._inject_lock:
-            self._injecting += 1
-        try:
-            yield
-        finally:
-            with self._inject_lock:
-                self._injecting -= 1
-
-    # ---- internals --------------------------------------------------------
-
-    def _watch_escape(self) -> None:
-        try:
-            from pynput import keyboard
-        except Exception:
-            return  # no Esc support; the banner still works
+        def physical_key(_message, data):
+            # LLKHF_INJECTED distinguishes the agent's Esc from a physical Esc,
+            # including when both arrive during a long typing action.
+            return not data.flags & 0x10
 
         def on_press(key):
-            try:
-                if key != keyboard.Key.esc or self._injecting:
-                    return
-                if time.monotonic() - self._last_show > self.idle_seconds + 2:
-                    return  # no banner on screen, so nothing to cancel
-                self._cancel.set()
-                self._q.put(("hide", None))
-            except Exception:
-                pass
+            if key == keyboard.Key.esc:
+                with self._lock:
+                    if time.monotonic() < self._deadline:
+                        self._cancelled = True
+                        self._deadline = 0
 
-        listener = keyboard.Listener(on_press=on_press)
-        listener.daemon = True
-        listener.start()
+        self._listener = keyboard.Listener(on_press=on_press, win32_event_filter=physical_key)
+        self._listener.start()
+        self._listener.wait()
+
+    def activate(self, pointer: tuple[int, int], *, restart: bool = False) -> bool:
+        """Show before acting. A physical Esc stays latched until an explicit restart."""
+        with self._lock:
+            if restart:
+                self._cancelled = False
+            if self._cancelled:
+                return False
+            if restart or time.monotonic() >= self._deadline:
+                self._pointer = pointer
+            self._deadline = time.monotonic() + self.idle_seconds
+        if self._shown.wait(2) and not self._error:
+            return self.continue_action()
+        with self._lock:
+            self._deadline = 0
+            if self._cancelled:
+                return False
+        raise RuntimeError("Could not show the desktop indicator") from self._error
+
+    def continue_action(self) -> bool:
+        with self._lock:
+            if self._cancelled:
+                return False
+            self._deadline = time.monotonic() + self.idle_seconds
+            return True
+
+    def move(self, x: int, y: int) -> None:
+        with self._lock:
+            self._pointer = (x, y)
+
+    def finish(self) -> None:
+        with self._lock:
+            self._deadline = 0
 
     def _run(self) -> None:
         import tkinter as tk
-        from tkinter import font as tkfont
 
+        try:
+            self._show_window(tk)
+        except (OSError, tk.TclError) as exc:
+            self._error = exc
+            self._ready.set()
+
+    def _show_window(self, tk) -> None:
         root = tk.Tk()
         root.withdraw()
         root.overrideredirect(True)
         root.attributes("-topmost", True)
+        transparent = "#010203"
+        root.attributes("-transparentcolor", transparent)
 
-        text = f"{self.label} is using your computer   ·   Esc to cancel"
-        f = tkfont.Font(family="Segoe UI", size=13)
-        width = f.measure(text) + 48
-        height = f.metrics("linespace") + 26
-
-        canvas = tk.Canvas(root, width=width, height=height, highlightthickness=0, bg=BG)
-        canvas.pack()
-        _round_rect(canvas, 1, 1, width - 1, height - 1, 12, fill=BG, outline="")
-        canvas.create_text(width / 2, height / 2, text=text, fill=FG, font=f)
-
-        # Bottom centre, clear of the taskbar.
+        screen_size = (root.winfo_screenwidth(), root.winfo_screenheight())
+        canvas = tk.Canvas(root, highlightthickness=0, bg=transparent)
+        canvas.pack(fill="both", expand=True)
+        canvas.create_rectangle(1, 1, 1, 1, outline="#ffd340", width=3, tags="border")
+        canvas.create_rectangle(0, 0, 0, 0, fill="#172638", outline="", tags="label-bg")
+        canvas.create_text(
+            0, 0, text=f"{self.label} is using your computer  |  Esc to stop",
+            fill="white", font=("Segoe UI", 11), tags="label",
+        )
+        canvas.create_polygon(0, 0, fill="#2898ff", outline="white", width=2, tags="pointer")
+        root.geometry(f"{screen_size[0]}x{screen_size[1]}+0+0")
         root.update_idletasks()
-        sw = root.winfo_screenwidth()
-        sh = root.winfo_screenheight()
-        x = (sw - width) // 2
-        y = sh - height - 90
-        root.geometry(f"{width}x{height}+{x}+{y}")
 
-        self._exclude_from_capture(root)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_long)
+        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
+        user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
 
-        state = {"visible": False, "token": 0}
-
-        def apply_show():
-            state["token"] += 1
-            token = state["token"]
-            if not state["visible"]:
-                root.deiconify()
-                root.attributes("-topmost", True)
-                state["visible"] = True
-            root.after(self.idle_ms, lambda: auto_hide(token))
-
-        def auto_hide(token):
-            if token == state["token"] and state["visible"]:
-                root.withdraw()
-                state["visible"] = False
-
-        def apply_hide():
-            state["token"] += 1
-            if state["visible"]:
-                root.withdraw()
-                state["visible"] = False
+        hwnd = user32.GetAncestor(root.winfo_id(), 2)  # GA_ROOT gets Tk's top-level wrapper.
+        exstyle = -20
+        flags = 0x08000000 | 0x20 | 0x80  # WS_EX_NOACTIVATE | TRANSPARENT | TOOLWINDOW
+        ctypes.set_last_error(0)
+        previous_style = user32.SetWindowLongW(hwnd, exstyle, user32.GetWindowLongW(hwnd, exstyle) | flags)
+        if not previous_style and ctypes.get_last_error():
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not user32.SetWindowDisplayAffinity(hwnd, 0x11):  # WDA_EXCLUDEFROMCAPTURE
+            raise ctypes.WinError(ctypes.get_last_error())
 
         def pump():
-            try:
-                while True:
-                    action, _ = self._q.get_nowait()
-                    if action == "show":
-                        apply_show()
-                    elif action == "hide":
-                        apply_hide()
-            except queue.Empty:
-                pass
-            root.after(50, pump)
+            nonlocal screen_size
+            with self._lock:
+                visible = time.monotonic() < self._deadline
+                x, y = self._pointer
+            if visible:
+                width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+                if screen_size != (width, height):
+                    screen_size = (width, height)
+                    root.geometry(f"{width}x{height}+0+0")
+                canvas.coords("border", 1, 1, width - 2, height - 2)
+                canvas.coords("label", width / 2, height - 38)
+                left, top, right, bottom = canvas.bbox("label")
+                canvas.coords("label-bg", left - 12, top - 6, right + 12, bottom + 6)
+                x_direction = -1 if x > width - 25 else 1
+                y_direction = -1 if y > height - 26 else 1
+                pointer = [(x + dx * x_direction, y + dy * y_direction) for dx, dy in POINTER_SHAPE]
+                canvas.coords("pointer", *[coordinate for point in pointer for coordinate in point])
+                if not self._shown.is_set():
+                    root.deiconify()
+                    root.update_idletasks()
+                    self._shown.set()
+            elif self._shown.is_set():
+                root.withdraw()
+                self._shown.clear()
+            root.after(20, pump)
 
-        root.after(50, pump)
+        root.after(0, pump)
         self._ready.set()
         root.mainloop()
-
-    @staticmethod
-    def _exclude_from_capture(root) -> None:
-        """Keep the banner out of screenshots (Win10 2004+). Best effort."""
-        try:
-            hwnd = root.winfo_id()
-            user32 = ctypes.windll.user32
-            for candidate in (hwnd, user32.GetParent(hwnd)):
-                if candidate:
-                    user32.SetWindowDisplayAffinity(candidate, WDA_EXCLUDEFROMCAPTURE)
-        except Exception:
-            pass
